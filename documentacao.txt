@@ -1,0 +1,465 @@
+================================================================================
+                     DOCUMENTAÇÃO TÉCNICA DO SISTEMA
+                              STOCKFLOW
+              Sistema SaaS Modular de Gestão Operacional
+================================================================================
+
+Última Atualização: 08/03/2026
+
+================================================================================
+                          1. VISÃO GERAL
+================================================================================
+
+O StockFlow é um sistema SaaS multi-tenant modular para gestão operacional de
+empresas. Cada empresa opera em um ambiente isolado com dados completamente
+segregados via Row Level Security (RLS) no PostgreSQL.
+
+Características Fundamentais:
+- Multi-tenancy com isolamento total por empresa (company_id)
+- Módulos ativados individualmente por empresa pelo Admin da Plataforma
+- Acesso de usuários controlado por atribuição manual de módulos
+- Suporte a múltiplas unidades (filiais) por empresa
+- Progressive Web App (PWA) com suporte offline
+- Modo Ajuda (Impersonação) para suporte técnico
+
+Stack Tecnológico:
+- Frontend: React 18, TypeScript, Vite, Tailwind CSS, shadcn/ui
+- Estado: TanStack Query (React Query)
+- Roteamento: React Router DOM 6
+- Backend: Lovable Cloud (PostgreSQL + Edge Functions + Auth)
+- Gráficos: Recharts
+- Exportação: jsPDF, xlsx
+
+================================================================================
+                    2. ARQUITETURA DE CONTEXTO
+================================================================================
+
+O sistema utiliza uma cadeia de Providers que garante a inicialização sequencial
+e segura do contexto antes de qualquer renderização:
+
+  BrowserRouter
+    └─ QueryClientProvider
+        └─ ThemeProvider
+            └─ AuthProvider          ← Sessão + Profile + Roles
+                └─ ImpersonationProvider ← Modo Ajuda + executionRole
+                    └─ UnitProvider   ← Unidades + selectedUnit
+                        └─ ModuleGuard ← Controle de módulos
+                            └─ Routes
+
+2.1 AuthContext (src/contexts/AuthContext.tsx)
+─────────────────────────────────────────────
+Responsável por:
+- Gerenciar sessão do Supabase Auth (login/signup/signOut)
+- Carregar profile e roles do usuário autenticado
+- Verificar se usuário ou empresa está bloqueado (force signOut)
+- Invalidar sessões ativas em active_sessions ao sair
+- Expor helpers: isPlatformAdmin(), isSuperAdmin(), isUnitAdmin(), etc.
+
+2.2 ImpersonationContext (src/contexts/ImpersonationContext.tsx)
+───────────────────────────────────────────────────────────────
+Responsável por:
+- Gerenciar o Modo Ajuda (impersonação de empresa)
+- Calcular o executionRole baseado na role real + estado de impersonação
+- Quando Platform Admin impersona → executionRole = 'super_admin'
+- Registrar logs em impersonation_logs e admin_logs
+- Expor helpers: isEffectivePlatformAdmin(), isEffectiveSuperAdmin(), etc.
+
+2.3 UnitContext (src/contexts/UnitContext.tsx)
+─────────────────────────────────────────────
+Responsável por:
+- Carregar unidades disponíveis para o usuário/empresa
+- Para Platform Admin impersonando: busca unidades da empresa impersonada
+- Persistir seleção de unidade em localStorage
+- Expor: selectedUnit, units[], contextReady
+
+2.4 useCompanyContext (src/hooks/useCompanyContext.ts)
+─────────────────────────────────────────────────────
+Hook centralizado que retorna:
+- effectiveCompanyId: impersonatingCompanyId || profile.company_id
+- activeUnitId: selectedUnit do UnitContext
+- executionRole: do ImpersonationContext
+- isContextReady: true quando Auth + Unit + Company estão carregados
+- isImpersonating: flag de Modo Ajuda
+
+REGRA: Todas as queries DEVEM usar effectiveCompanyId, nunca profile.company_id.
+
+2.5 useScopedQuery (src/hooks/useScopedQuery.ts)
+────────────────────────────────────────────────
+Wrapper sobre useQuery que:
+- Bloqueia execução se effectiveCompanyId for null
+- Opcionalmente bloqueia se activeUnitId for null (requireUnit=true)
+- Injeta companyId e unitId na queryKey automaticamente
+- Fornece companyId e unitId no queryFn
+
+Uso recomendado:
+```typescript
+const { data } = useScopedQuery({
+  queryKey: ['items'],
+  queryFn: ({ companyId, unitId }) =>
+    supabase.from('stock_items').select('*')
+      .eq('company_id', companyId)
+      .eq('unit_id', unitId!),
+  requireUnit: true,
+});
+```
+
+================================================================================
+                    3. HIERARQUIA DE PERMISSÕES
+================================================================================
+
+3.1 Roles (armazenadas em user_roles, nunca em profiles)
+────────────────────────────────────────────────────────
+
+1. Platform Admin
+   - Acesso total e imutável à plataforma
+   - Gerencia todas as empresas, módulos e segurança global
+   - Oculto das visões internas das empresas
+   - Pode usar Modo Ajuda para visualizar qualquer empresa
+
+2. Super Admin
+   - Criador da empresa (criado automaticamente no signup)
+   - Controle administrativo total sobre sua organização
+   - Acesso automático a todos os módulos habilitados
+   - Gerencia usuários, unidades e configurações internas
+
+3. Admin da Empresa (unit_admin)
+   - Criado pelo Super Admin para gestão operacional
+   - Gerencia usuários e módulos (sem acesso a configurações globais)
+   - Acesso automático a todos os módulos habilitados
+
+4. Technician
+   - Perfil operacional com acesso a módulos atribuídos
+   - Pode gerenciar estoque e equipamentos
+   - Não pode criar itens ou equipamentos
+
+5. Requestor
+   - Acesso restrito a solicitações de estoque
+   - Sem acesso a notificações ou importação
+
+6. Totem
+   - Interface simplificada para tablets/quiosques
+   - Apenas operações de saída via solicitação
+
+7. Autoatendimento
+   - Acesso por token temporário (sem conta)
+   - Sessão isolada do login padrão
+
+3.2 Permissões Granulares por Ação
+──────────────────────────────────
+Tabela: user_action_permissions
+Ações: Criar, Editar, Excluir, Ver Relatórios
+Aplica-se a usuários sem perfil administrativo.
+
+3.3 Controle de Módulos
+───────────────────────
+- company_modules: módulos habilitados por empresa
+- user_modules: acesso individual do usuário ao módulo
+- ModuleGuard: componente que oculta menu e bloqueia URL
+- Administradores têm acesso automático a todos os módulos ativos
+
+================================================================================
+                    4. MÓDULOS DO SISTEMA
+================================================================================
+
+4.1  Estoque (estoque)
+4.2  Abastecimento (abastecimento) — depende: Estoque
+4.3  PDV / Vendas (vendas) — depende: Estoque
+4.4  Financeiro (financeiro) — depende: Vendas ou Abastecimento
+4.5  Clientes (clientes)
+4.6  Indicações (indicacao) — depende: Vendas, Clientes
+4.7  Contratos (contratos)
+4.8  Agendamentos (agendamentos_reservas)
+4.9  Regras Inteligentes (regras_inteligentes)
+4.10 RH & Administrativo (rh_administrativo) — Hub com 7 submódulos:
+     - Colaboradores, NR & Conformidade, Documentos, Ponto,
+       Atestados & Afastamentos, Alertas & Vencimentos, Configurações RH
+4.11 Autoatendimento (autoatendimento)
+
+================================================================================
+                    5. MODO AJUDA (IMPERSONAÇÃO)
+================================================================================
+
+Permite que Platform Admins visualizem o sistema sob o contexto de uma empresa
+específica sem trocar de conta.
+
+Fluxo:
+1. Platform Admin seleciona empresa no painel
+2. Sistema chama RPC start_impersonation(_company_id)
+3. profiles.impersonating_company_id é atualizado
+4. get_my_company_id() (SQL) prioriza impersonating_company_id
+5. executionRole muda para 'super_admin'
+6. Todas as queries passam a usar o company_id da empresa impersonada
+7. Banner fixo indica modo ativo
+8. Ao sair: stop_impersonation() limpa o campo
+
+Auditoria:
+- impersonation_logs: registra start/stop com timestamps e metadata
+- admin_logs: registra ação de início/fim
+- security_logs: registra via funções SQL
+
+================================================================================
+                    6. SISTEMA DE LIMITES (PLANOS)
+================================================================================
+
+Tabela: company_limits (1:1 com companies)
+Campos: max_users, max_products, max_sales_per_month,
+        max_whatsapp_messages_per_month, max_self_service_sessions
+
+Validação:
+- null = ilimitado (sem bloqueio)
+- Backend (Edge Function create-team-member): valida max_users antes de criar
+- Frontend (Stock.tsx): valida max_products antes de abrir form
+- Frontend (Sales.tsx): valida max_sales_per_month antes de criar venda
+- Hook useCompanyLimitCheck: helper centralizado para validações
+
+Função SQL: check_company_limit(_company_id, _limit_type)
+- Retorna { allowed, current, max, remaining }
+
+================================================================================
+                    7. SEGURANÇA
+================================================================================
+
+7.1 Autenticação
+- Supabase Auth com email/senha
+- CAPTCHA matemático obrigatório no login padrão
+- Proteção contra força bruta: bloqueio temporário após N falhas
+- Configurável via platform_security_settings
+- Persistência de bloqueio em banco (login_attempts.locked_until)
+
+7.2 Row Level Security (RLS)
+- Todas as 71 tabelas possuem RLS habilitado
+- 211 policies implementadas
+- Isolamento via get_my_company_id() (SECURITY DEFINER)
+- Suporte a impersonação via profiles.impersonating_company_id
+- Bloqueio explícito para usuários anônimos em tabelas sensíveis
+
+7.3 Funções SECURITY DEFINER
+- has_role(): verifica role sem recursão
+- get_my_company_id(): retorna company_id efetivo
+- is_user_blocked(): verifica bloqueio
+- start_impersonation() / stop_impersonation()
+- record_login_attempt() / check_login_lockout()
+- clear_user_lockout()
+- invalidate_user_sessions()
+
+7.4 Auditoria
+- admin_logs: ações administrativas
+- security_logs: eventos de segurança (login, lockout, etc.)
+- impersonation_logs: histórico de Modo Ajuda
+- employee_history: alterações em colaboradores
+- stock_movements: imutável (UPDATE/DELETE bloqueados)
+- equipment_movements: imutável
+
+7.5 Sessões Ativas
+- active_sessions: rastreamento de sessões
+- Platform Admin pode visualizar e encerrar sessões
+- Invalidação automática ao fazer signOut
+
+================================================================================
+                    8. EDGE FUNCTIONS
+================================================================================
+
+8.1 create-team-member
+- Cria usuário com validação de role e empresa
+- Valida limite max_users antes de criar
+- Atribui roles e unidades automaticamente
+
+8.2 reset-user-password
+- Apenas Platform Admin
+- Reseta senha de qualquer usuário
+
+8.3 delete-user
+- Apenas Platform Admin
+- Remove usuário e dados relacionados
+
+8.4 self-service-request
+- Processa solicitações de autoatendimento
+
+8.5 self-service-stock
+- Consulta estoque para autoatendimento
+
+================================================================================
+                    9. AUTOATENDIMENTO
+================================================================================
+
+- Acesso por token temporário (6 dígitos, validade 60s)
+- Gerado pelo administrador via generate_self_service_token()
+- Sessão dedicada (self_service_sessions) com validade de 8h
+- Limite de sessões configurável via company_limits
+- Validação de empresa bloqueada e módulo ativo
+- Vínculo com estoque da unidade selecionada
+
+================================================================================
+                    10. PADRÃO OBRIGATÓRIO PARA NOVAS PÁGINAS
+================================================================================
+
+Toda nova página DEVE seguir este padrão:
+
+```typescript
+import { useCompanyContext } from "@/hooks/useCompanyContext";
+
+export default function MinhaPage() {
+  const { effectiveCompanyId, activeUnitId, isContextReady } = useCompanyContext();
+
+  // 1. Loading state
+  if (!isContextReady) {
+    return <div>Carregando...</div>;
+  }
+
+  // 2. Usar effectiveCompanyId em TODAS as queries
+  // 3. Nunca usar profile?.company_id diretamente
+  // 4. Usar useScopedQuery quando possível
+  // 5. Tratar estados: loading, error, empty
+}
+```
+
+Checklist:
+□ Usa useCompanyContext ou useScopedQuery
+□ Verifica isContextReady antes de renderizar
+□ Usa effectiveCompanyId (nunca profile.company_id)
+□ Possui loading state
+□ Possui error state
+□ Possui empty state
+□ Dependências de useEffect incluem effectiveCompanyId e activeUnitId
+
+================================================================================
+                    11. BOAS PRÁTICAS
+================================================================================
+
+- Ativar apenas módulos que a empresa utiliza
+- Revisar acessos periodicamente
+- Respeitar dependências entre módulos
+- Manter logs de auditoria ativos
+- Usar senhas fortes e não compartilhar credenciais
+- Configurar limites de tentativas de login adequados
+- Documentar módulos por departamento
+- Sempre usar get_my_company_id() em RLS policies
+- Nunca armazenar roles na tabela profiles
+- Todas as funções sensíveis devem ser SECURITY DEFINER
+
+================================================================================
+                    12. ROTAS DO SISTEMA
+================================================================================
+
+Públicas:
+- /auth — Login/Cadastro
+
+Protegidas (Autenticação obrigatória):
+- /dashboard — Dashboard principal
+- /stock — Gestão de estoque
+- /history — Histórico de movimentações
+- /equipment — Equipamentos
+- /movements — Movimentações de equipamentos
+- /units — Unidades/Filiais
+- /team — Gestão de equipe
+- /reports — Relatórios
+- /advanced — Análises avançadas
+- /advanced-reports — Relatórios avançados
+- /settings — Configurações
+- /suppliers — Fornecedores
+- /fuel-supply — Abastecimento
+- /finance — Financeiro
+- /sales — PDV / Vendas
+- /customers — Clientes
+- /referrals — Indicações
+- /contracts — Contratos
+- /bookings — Agendamentos
+- /intelligent-rules — Regras inteligentes
+- /admin-settings — Configurações da empresa
+- /requests — Solicitações de estoque
+- /requestor — Dashboard do solicitante
+- /transfer — Transferências
+- /purchase-suggestions — Sugestões de compra
+- /backup-import — Backup e importação
+- /system-docs — Documentação do sistema
+- /access-denied — Acesso negado
+
+Plataforma (Platform Admin):
+- /platform-admin — Painel administrativo
+- /platform-companies — Gestão de empresas
+- /platform-security — Segurança da plataforma
+- /platform-pending — Itens pendentes
+
+Especiais:
+- /totem — Interface Totem
+- /autoatendimento — Autoatendimento (token)
+
+RH (Hub):
+- /rh — Dashboard RH
+- /rh/employees — Colaboradores
+- /rh/compliance — NR & Conformidade
+- /rh/documents — Documentos RH
+- /rh/time-tracking — Ponto
+- /rh/medical-leaves — Atestados
+- /rh/alerts — Alertas & Vencimentos
+- /rh/settings — Configurações RH
+
+================================================================================
+                    13. CHANGELOG – ATUALIZAÇÕES RECENTES
+================================================================================
+
+13.1 Visão 360 – Devolução de Item (08/03/2026)
+─────────────────────────────────────────────────
+- Itens devolvidos (movimentação tipo "entrada" com employee_id) agora são
+  marcados como "Devolvido" na Visão 360 do colaborador.
+- O sistema calcula o saldo líquido (saídas - entradas) por item para
+  identificar quais itens ainda estão ativos com o colaborador.
+- Devoluções são registradas automaticamente no histórico geral.
+
+13.2 Dashboard – Reorganização de Cards (08/03/2026)
+────────────────────────────────────────────────────
+- O Dashboard já suporta reorganização via drag-and-drop no painel
+  "Personalizar Dashboard" (botão Personalizar).
+- Usuários podem ativar/desativar e reordenar widgets com persistência
+  de layout por perfil na tabela dashboard_user_layouts.
+
+13.3 Configurações do Sistema – Import Desativado (08/03/2026)
+──────────────────────────────────────────────────────────────
+- A funcionalidade de importação de dados na aba Sistema das Configurações
+  foi desativada.
+- Importações devem ser realizadas via Admin da Plataforma → BKP ou
+  via a página dedicada de Backup & Importação (/backup-import).
+
+13.4 Admin da Plataforma – Exportação CSV (08/03/2026)
+─────────────────────────────────────────────────────
+- Nova aba "Exportação CSV" no painel de Admin da Plataforma.
+- Permite exportar todas as tabelas de uma empresa em formato XLSX/CSV.
+- Inclui: colaboradores, equipamentos, estoque, movimentações, finanças,
+  governança, telefones, e-mails, permissões, auditoria e mais.
+- Objetivo: backup completo dos dados por empresa.
+
+13.5 Governança de Acessos – Permissões por Colaborador (08/03/2026)
+───────────────────────────────────────────────────────────────────
+- Corrigida e aprimorada a aba "Permissões por Colaborador".
+- Adicionada visualização detalhada das permissões de cada colaborador
+  com dialog mostrando: pasta, caminho, nível, status, herança e data.
+- Possibilidade de revogar acessos diretamente na visualização detalhada.
+- Exibição do nível máximo de acesso (destaque para "Total").
+- Badge de alerta visual para colaboradores com acesso "Total".
+
+13.6 RH – CPF Opcional no Cadastro (08/03/2026)
+───────────────────────────────────────────────
+- O campo CPF não é mais obrigatório ao cadastrar colaboradores.
+- Permite cadastro sem CPF preenchido.
+- Validação atualizada: apenas Nome, Cargo, Setor e Data de Admissão
+  são obrigatórios.
+
+13.7 Equipamentos – Estado do Item e Observações (08/03/2026)
+────────────────────────────────────────────────────────────
+- Novos campos adicionados ao cadastro de equipamentos:
+  - Estado do Item: Bom, Em uso, Danificado, Quebrado, Em manutenção
+  - Observações do Estado: campo texto livre para detalhes
+    (ex: "Tela quebrada", "Bateria fraca")
+- Colunas item_condition e condition_notes adicionadas à tabela equipment.
+- Estado exibido na listagem principal de equipamentos.
+
+13.8 Cofre de Senhas – Segurança (anterior)
+───────────────────────────────────────────
+- Senha hardcoded removida do código.
+- Senha do cofre agora é por empresa, armazenada com bcrypt.
+- Validação via RPC verify_vault_password (SECURITY DEFINER).
+- Configuração via Admin da Plataforma → Segurança → Cofre.
+
+================================================================================
+                    FIM DA DOCUMENTAÇÃO
+================================================================================
